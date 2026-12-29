@@ -1,0 +1,503 @@
+import io
+import random
+import threading
+import time
+from urllib.parse import unquote
+
+import requests
+
+from android_utils import run_on_ui_thread
+from base_plugin import BasePlugin, MethodHook
+from client_utils import get_user_config, run_on_queue, send_request
+from com.exteragram.messenger.api.dto import BadgeDTO
+from hook_utils import find_class
+from java.util import Locale
+from org.telegram.tgnet import TLRPC
+from ui.bulletin import BulletinHelper
+from ui.settings import Divider, Header, Switch, Text
+
+__id__ = "newgram_id"
+__name__ = "Newgram ID"
+__description__ = (
+    "Свой UID и фирменный значок Newgram рядом с именем. Все, у кого стоит плагин, видят друг друга.\n\n"
+    "На сервер Newgram отправляются только ID вашего аккаунта и вид клиента. "
+    "Скрыть значок или удалить UID можно в настройках плагина."
+)
+__author__ = "@ouiexq"
+__version__ = "1.2.0"
+__icon__ = "msg_contacts"
+__min_version__ = "11.12.0"
+__permissions__ = ["network", "messages.read", "messages.send", "settings", "hooks"]
+
+SERVER = "https://newgram-id.newgram-merphony.workers.dev"
+REFRESH = 15 * 60
+TICK = 60
+RETRY = 10 * 60
+REGISTER_AGAIN = 7 * 24 * 60 * 60
+
+# The badges of Newgram: violet for everyone, orange for the owner.
+MEMBER_COLORS = ((123, 63, 242), (255, 92, 122))
+OWNER_COLORS = ((245, 158, 11), (234, 88, 12))
+
+RU = {
+    "owner": "Владелец", "mine": "Мой UID", "none": "ещё не выдан", "users": "Пользователей со значком",
+    "show": "Показывать мой значок", "show_info": "Его видят другие пользователи Newgram",
+    "groups": "Ещё и подпись перед именем в группах",
+    "create": "Создать фирменные значки", "create_info": "Видно только вам. Нужно, если они не появились сами",
+    "creating": "Создаю набор значков…", "created": "Значок появился рядом с вашим именем",
+    "create_failed": "Не получилось создать значки: ",
+    "delete": "Удалить мой UID", "deleted": "UID удалён, плагин можно выключить",
+    "failed": "Сервер Newgram не отвечает, попробуйте позже", "update": "Обновить", "updated": "Список обновлён",
+    "about": "UID привязан к аккаунту. На сервере хранятся только ID аккаунта, UID и вид клиента.",
+}
+EN = {
+    "owner": "Owner", "mine": "My UID", "none": "not assigned yet", "users": "Users with the badge",
+    "show": "Show my badge", "show_info": "Other Newgram users see it",
+    "groups": "Also a label before the name in groups",
+    "create": "Create the badges", "create_info": "Only you see this. For when they did not appear by themselves",
+    "creating": "Creating the badges…", "created": "The badge is next to your name now",
+    "create_failed": "The badges were not created: ",
+    "delete": "Delete my UID", "deleted": "The UID is deleted, you can turn the plugin off",
+    "failed": "The server of Newgram does not answer, try again later", "update": "Refresh", "updated": "The list is updated",
+    "about": "The UID belongs to the account. The server keeps only the account ID, the UID and the kind of client.",
+}
+
+
+def tr(key):
+    try:
+        russian = str(Locale.getDefault().getLanguage()) in ("ru", "uk", "be")
+    except Exception:
+        russian = False
+    return (RU if russian else EN)[key]
+
+
+def draw_badge(colors, side=100, scale=8):
+    """The logo of Newgram on a rounded square, as WEBP."""
+    from PIL import Image, ImageDraw
+
+    big = side * scale
+    unit = big * 0.52 / 296.0
+
+    def point(x, y):
+        return big / 2.0 + (x - 256.0) * unit, big / 2.0 + (y - 256.0) * unit
+
+    square = Image.new("L", (big, big), 0)
+    skip = big * 0.06
+    ImageDraw.Draw(square).rounded_rectangle((skip, skip, big - skip, big - skip), radius=big * 0.28, fill=255)
+    letter = Image.new("L", (big, big), 0)
+    pen = ImageDraw.Draw(letter)
+    pen.polygon([point(177.1, 144), point(377.1, 320), point(334.9, 368), point(134.9, 192)], fill=255)
+    for left, top in ((124, 136), (324, 108)):
+        pen.rounded_rectangle((*point(left, top), *point(left + 64, top + 268)), radius=32 * unit, fill=255)
+    first, second = colors
+    back = Image.new("RGB", (side, side))
+    back.putdata([tuple(round(first[i] + (second[i] - first[i]) * (x + y) / (2.0 * side - 2)) for i in range(3))
+                  for y in range(side) for x in range(side)])
+    back.paste((255, 255, 255), (0, 0), letter.resize((side, side), Image.LANCZOS))
+    back.putalpha(square.resize((side, side), Image.LANCZOS))
+    result = io.BytesIO()
+    back.save(result, "WEBP", lossless=True)
+    return result.getvalue()
+
+
+class After(MethodHook):
+    def __init__(self, call):
+        super().__init__()
+        self.call = call
+
+    def after_hooked_method(self, param):
+        self.call(param)
+
+
+class NewgramIdPlugin(BasePlugin):
+    def on_plugin_load(self):
+        self.lock = threading.RLock()
+        self.people = {int(key): tuple(value) for key, value in (self.get_setting("people", {}) or {}).items()}
+        self.accounts = dict(self.get_setting("accounts", {}) or {})
+        self.failed = {}
+        self.tag = None
+        self.busy = False
+        self.refreshed = 0
+        self.pulse_hook = None
+        self.creating = False
+        self.offered = False
+        self.emoji = dict(self.get_setting("emoji", {}) or {})
+        self.stopped = False
+        self._hook("org.telegram.ui.Cells.ChatMessageCell", "getAuthorName", After(self._author_name))
+        self._hook("com.exteragram.messenger.badges.BadgesController", "getBadge", After(self._badge))
+        run_on_ui_thread(self._tick, 3000)
+
+    def on_plugin_unload(self):
+        self.stopped = True
+
+    def _hook(self, class_name, method_name, hook):
+        try:
+            return self.hook_all_methods(find_class(class_name), method_name, hook)
+        except Exception as error:
+            self.log("hook %s failed: %s" % (method_name, error))
+            return None
+
+    # Names
+
+    def _find(self, peer):
+        try:
+            return self.people.get(int(getattr(peer, "id", peer) or 0))
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _role(person):
+        return tr("owner") if person[1] == "owner" else "NewGram"
+
+    def _badge(self, param):
+        person = self._find(param.args[0] if param.args else None)
+        document = int(self.emoji.get(person[1]) or 0) if person else 0
+        if document:
+            param.setResult(BadgeDTO(document, "%s · UID %d" % (self._role(person), person[0])))
+
+    def _author_name(self, param):
+        name = param.getResult()
+        person = self._find(getattr(param.thisObject, "currentUser", None))
+        if person and name and self.get_setting("groups", False):
+            param.setResult("%s · %s" % (self._role(person), name))
+
+    # Data
+
+    def _me(self):
+        try:
+            return int(get_user_config().getClientUserId() or 0)
+        except Exception:
+            return 0
+
+    def _tick(self, *args):
+        if self.stopped:
+            return
+        try:
+            self._check()
+        finally:
+            run_on_ui_thread(self._tick, TICK * 1000)
+
+    def _check(self, force=False):
+        me = self._me()
+        now = time.time()
+        if not me or self.busy or self.get_setting("off", False):
+            return
+        account = self.accounts.get(str(me))
+        if not account or not account.get("token") or now - account.get("time", 0) > REGISTER_AGAIN:
+            if force or now - self.failed.get(me, 0) > RETRY:
+                self._register(me)
+        elif force or now - self.refreshed > REFRESH:
+            self.busy = True
+            run_on_queue(lambda: self._guard(me, lambda: self._load_people(me, force)))
+
+    def _guard(self, me, call):
+        try:
+            call()
+        except Exception as error:
+            self.log("server: %s" % type(error).__name__)
+            self.failed[me] = time.time()
+        finally:
+            self.busy = False
+
+    @staticmethod
+    def _call(method, path, token=None, body=None, tag=None):
+        headers = {"User-Agent": "Newgram"}
+        if token:
+            headers["Authorization"] = "Bearer " + token
+        if tag:
+            headers["If-None-Match"] = tag
+        return requests.request(method, SERVER + path, json=body, headers=headers, timeout=15)
+
+    def _register(self, me, hidden=None):
+        self.busy = True
+
+        def config():
+            answer = self._call("GET", "/v1/config")
+            answer.raise_for_status()
+            data = answer.json()
+            if not str(data["page"]).startswith(SERVER):
+                raise ValueError("page")
+            run_on_ui_thread(lambda: self._resolve(me, data["bot"], data["page"], hidden))
+
+        def first():
+            try:
+                config()
+            except Exception as error:
+                self._fail(me, type(error).__name__)
+
+        run_on_queue(first)
+
+    def _fail(self, me, reason):
+        self.log("register: %s" % reason)
+        self.failed[me] = time.time()
+        self.busy = False
+
+    # Telegram signs the account for the mini app of the bot, so nobody can take the UID of someone else.
+    def _resolve(self, me, bot, page, hidden):
+        def done(response, error):
+            users = getattr(response, "users", None) if response is not None else None
+            user = next((item for item in (users or []) if getattr(item, "bot", False)), None)
+            if user is None:
+                self._fail(me, "bot is not found")
+                return
+            peer = TLRPC.TL_inputPeerUser()
+            peer.user_id = user.id
+            peer.access_hash = user.access_hash
+            target = TLRPC.TL_inputUser()
+            target.user_id = user.id
+            target.access_hash = user.access_hash
+            request = TLRPC.TL_messages_requestWebView()
+            request.from_bot_menu = True
+            request.peer = peer
+            request.bot = target
+            request.url = page
+            request.flags |= 2
+            request.platform = "tdesktop"
+            send_request(request, lambda result, failure: self._login(me, result, hidden))
+
+        request = TLRPC.TL_contacts_resolveUsername()
+        request.username = bot
+        send_request(request, done)
+
+    def _login(self, me, result, hidden):
+        url = str(getattr(result, "url", "") or "") if result is not None else ""
+        _, found, tail = url.partition("tgWebAppData=")
+        if not found:
+            self._fail(me, "no login")
+            return
+        body = {"initData": unquote(tail.split("&", 1)[0]), "platform": "windows"}
+        if hidden is not None:
+            body["hidden"] = bool(hidden)
+
+        def send():
+            answer = self._call("POST", "/v1/register", body=body)
+            answer.raise_for_status()
+            data = answer.json()
+            if int(data["id"]) != me:
+                raise ValueError("another account")
+            self._apply(me, data)
+            self._load_people(me)
+
+        run_on_queue(lambda: self._guard(me, send))
+
+    def _apply(self, me, data):
+        with self.lock:
+            account = dict(self.accounts.get(str(me)) or {})
+            account.update(uid=int(data["uid"]), role=str(data["role"]), hidden=bool(data["hidden"]))
+            if data.get("token"):
+                account.update(token=str(data["token"]), time=time.time())
+            self.accounts[str(me)] = account
+            if account["hidden"]:
+                self.people.pop(me, None)
+            else:
+                self.people[me] = (account["uid"], account["role"])
+        run_on_ui_thread(self._changed)
+
+    def _load_people(self, me, force=False):
+        account = self.accounts.get(str(me)) or {}
+        answer = self._call("GET", "/v1/badges", account.get("token"), tag=self.tag)
+        if answer.status_code == 401:
+            account["token"] = ""
+            return
+        if answer.status_code == 200:
+            data = answer.json()
+            people = {int(ident): (int(uid), str(role)) for ident, uid, role in data["users"]}
+            emoji = {str(key): str(value) for key, value in (data.get("emoji") or {}).items()}
+            self.tag = answer.headers.get("ETag")
+            changed = people != self.people or emoji != self.emoji
+            self.people = people
+            self.emoji = emoji
+            if changed:
+                run_on_ui_thread(self._changed)
+        elif answer.status_code != 304:
+            answer.raise_for_status()
+        self.refreshed = time.time()
+        if account.get("role") == "owner" and not self.emoji and not self.offered:
+            self.offered = True
+            run_on_ui_thread(self._create_badges)
+        if force:
+            run_on_ui_thread(lambda: BulletinHelper.show_success(tr("updated")))
+
+    def _changed(self):
+        self.set_setting("people", {str(key): list(value) for key, value in self.people.items()})
+        self.set_setting("emoji", self.emoji)
+        self.set_setting("accounts", self.accounts, reload_settings=True)
+        # The client draws the names again when the set of hooks changes.
+        if self.pulse_hook:
+            for hook in self.pulse_hook:
+                self.unhook_method(hook)
+            self.pulse_hook = None
+        else:
+            self.pulse_hook = self._hook("org.telegram.ui.Cells.ChatMessageCell", "getNameFromDialogId", After(lambda param: None))
+
+    # Settings
+
+    def create_settings(self):
+        account = self.accounts.get(str(self._me())) or {}
+        person = (account.get("uid"), account.get("role")) if account.get("uid") else None
+        create = []
+        if account.get("role") == "owner" and not self.emoji:
+            create = [Text(text=tr("create"), subtext=tr("create_info"), icon="msg_emoji_stickers", accent=True, on_click=lambda view: self._create_badges())]
+        return [
+            Header(text="Newgram ID"),
+            *create,
+            Text(text=tr("mine"), subtext="%s · UID %d" % (self._role(person), person[0]) if person else tr("none"), icon="msg_contacts"),
+            Text(text=tr("users"), subtext=str(len(self.people)), icon="msg_groups"),
+            Text(text=tr("update"), icon="msg_retry", on_click=lambda view: self._refresh_pressed()),
+            Divider(text=tr("about")),
+            Switch(key="shown", text=tr("show"), subtext=tr("show_info"), default=True, on_change=self._show_changed),
+            Switch(key="groups", text=tr("groups"), default=False, on_change=lambda value: run_on_ui_thread(self._changed, 100)),
+            Divider(),
+            Text(text=tr("delete"), icon="msg_delete", red=True, on_click=lambda view: self._forget()),
+        ]
+
+    # The owner makes a set of two custom emoji from the images above, the server tells the others their numbers.
+
+    def _create_badges(self):
+        if self.creating or self.emoji:
+            return
+        self.creating = True
+        me = self._me()
+        BulletinHelper.show_info(tr("creating"))
+        ready = self.get_setting("made", None)
+        if ready:
+            run_on_queue(lambda: self._send_badges(me, dict(ready)))
+            return
+        self._upload(OWNER_COLORS, "\U0001F9E1", lambda owner: self._upload(MEMBER_COLORS, "\U0001F49C", lambda member: self._create_set(me, owner, member)))
+
+    def _create_failed(self, reason):
+        self.creating = False
+        self.log("badges: %s" % reason)
+        BulletinHelper.show_error(tr("create_failed") + str(reason))
+
+    def _request(self, request, done):
+        def answer(response, error):
+            if error is not None or response is None:
+                self._create_failed(getattr(error, "text", None) or "no answer")
+                return
+            try:
+                done(response)
+            except Exception as problem:
+                self._create_failed(type(problem).__name__)
+
+        send_request(request, answer)
+
+    def _upload(self, colors, emoji, done):
+        data = draw_badge(colors)
+        file = TLRPC.TL_inputFile()
+        file.id = random.getrandbits(62)
+        file.parts = 1
+        file.name = "emoji.webp"
+        file.md5_checksum = ""
+
+        def uploaded(response):
+            kind = TLRPC.TL_documentAttributeSticker()
+            kind.alt = emoji
+            kind.stickerset = TLRPC.TL_inputStickerSetEmpty()
+            size = TLRPC.TL_documentAttributeImageSize()
+            size.w = size.h = 100
+            media = TLRPC.TL_inputMediaUploadedDocument()
+            media.file = file
+            media.mime_type = "image/webp"
+            media.attributes = [kind, size]
+            request = TLRPC.TL_messages_uploadMedia()
+            request.peer = TLRPC.TL_inputPeerSelf()
+            request.media = media
+            self._request(request, ready)
+
+        def ready(response):
+            document = TLRPC.TL_inputDocument()
+            document.id = response.document.id
+            document.access_hash = response.document.access_hash
+            document.file_reference = response.document.file_reference
+            item = TLRPC.TL_inputStickerSetItem()
+            item.document = document
+            item.emoji = emoji
+            done(item)
+
+        request = TLRPC.TL_upload_saveFilePart()
+        request.file_id = file.id
+        request.file_part = 0
+        request.bytes = data
+        self._request(request, uploaded)
+
+    def _create_set(self, me, owner, member):
+        def created(response):
+            numbers = {str(pack.emoticon).rstrip("\ufe0f"): int(pack.documents[0]) for pack in response.packs if len(pack.documents)}
+            body = {"owner": str(numbers[owner.emoji]), "member": str(numbers[member.emoji])}
+            # The set is made: another try only has to tell the server its numbers.
+            self.set_setting("made", body)
+            run_on_queue(lambda: self._send_badges(me, body))
+
+        request = TLRPC.TL_stickers_createStickerSet()
+        request.emojis = True
+        request.flags |= 32
+        request.user_id = TLRPC.TL_inputUserSelf()
+        request.title = "Newgram"
+        request.short_name = "NewgramBadges_%x" % random.getrandbits(32)
+        request.stickers = [owner, member]
+        self._request(request, created)
+
+    def _send_badges(self, me, body):
+        try:
+            token = (self.accounts.get(str(me)) or {}).get("token")
+            self._call("POST", "/v1/emoji", token, body).raise_for_status()
+            self._load_people(me)
+            run_on_ui_thread(lambda: BulletinHelper.show_success(tr("created")))
+        except Exception as error:
+            reason = type(error).__name__
+            run_on_ui_thread(lambda: self._create_failed(reason))
+        finally:
+            self.creating = False
+
+    def _refresh_pressed(self):
+        self.set_setting("off", False)
+        self._check(force=True)
+
+    def _show_changed(self, value):
+        me = self._me()
+        account = self.accounts.get(str(me)) or {}
+        if not account.get("token"):
+            if value:
+                self.set_setting("off", False)
+                self._register(me, hidden=False)
+            return
+
+        def send():
+            answer = self._call("POST", "/v1/hidden", account["token"], {"hidden": not value})
+            if answer.status_code == 200:
+                self._apply(me, answer.json())
+                return
+            if answer.status_code == 401:
+                run_on_ui_thread(lambda: self._register(me, hidden=not value))
+                return
+            raise ValueError(answer.status_code)
+
+        def guarded():
+            try:
+                send()
+            except Exception as error:
+                self.log("hide: %s" % type(error).__name__)
+                run_on_ui_thread(lambda: self.set_setting("shown", not value, reload_settings=True))
+                run_on_ui_thread(lambda: BulletinHelper.show_error(tr("failed")))
+
+        run_on_queue(guarded)
+
+    def _forget(self):
+        me = self._me()
+        token = (self.accounts.get(str(me)) or {}).get("token")
+
+        def send():
+            try:
+                if token and self._call("DELETE", "/v1/me", token).status_code not in (200, 401):
+                    raise ValueError("server")
+            except Exception:
+                run_on_ui_thread(lambda: BulletinHelper.show_error(tr("failed")))
+                return
+            self.accounts.pop(str(me), None)
+            self.people = {}
+            self.tag = None
+            self.refreshed = 0
+            run_on_ui_thread(lambda: (self.set_setting("off", True), self._changed(), BulletinHelper.show_success(tr("deleted"))))
+
+        run_on_queue(send)
