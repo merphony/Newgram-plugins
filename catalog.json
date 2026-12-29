@@ -2,7 +2,7 @@
     "plugins": [
         {
             "author": "@ouiexq",
-            "category": "Other",
+            "category": "Utilities",
             "description": "Свой UID и фирменный значок Newgram рядом с именем. Все, у кого стоит плагин, видят друг друга.\n\nНа сервер Newgram отправляются только ID вашего аккаунта и вид клиента. Скрыть значок или удалить UID можно в настройках плагина.",
             "download": "https://raw.githubusercontent.com/merphony/Newgram-plugins/HEAD/plugins/newgram_id-2f158e900079.plugin",
             "hash": "2f158e900079134fbc37a90c31ff1d4e29e3d48498cc5273424f9e2e2fe5b8b9",
